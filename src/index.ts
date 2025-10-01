@@ -121,23 +121,31 @@ class MagentoMCPServer {
         }
       },
       {
-        name: 'fetch',
-        description: 'Fetch data from the Magento store. Use this to retrieve information about products, orders, customers, and categories. Supports natural language queries.',
+        name: 'search',
+        description: 'Search across products, orders, customers, and categories in the Magento store. Returns a list of relevant search results.',
         inputSchema: {
           type: 'object',
           properties: {
-            url: { 
+            query: { 
               type: 'string', 
-              description: 'Resource URL to fetch. Examples: "products", "orders", "customers", "categories", "products?query=under $50", "orders?status=processing"' 
-            },
-            method: {
-              type: 'string',
-              enum: ['GET'],
-              default: 'GET',
-              description: 'HTTP method (only GET supported)'
+              description: 'Search query string (e.g., "products under $50", "processing orders", "customers with gmail")' 
             }
           },
-          required: ['url']
+          required: ['query']
+        }
+      },
+      {
+        name: 'fetch',
+        description: 'Fetch the full contents of a specific document or item by its unique identifier.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            id: { 
+              type: 'string', 
+              description: 'Unique identifier for the document or item to fetch' 
+            }
+          },
+          required: ['id']
         }
       }
     ];
@@ -216,13 +224,27 @@ class MagentoMCPServer {
             ]
           };
 
+        case 'search':
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  await this.handleSearch(args?.query),
+                  null,
+                  2
+                )
+              }
+            ]
+          };
+
         case 'fetch':
           return {
             content: [
               {
                 type: 'text',
                 text: JSON.stringify(
-                  await this.handleFetch(args?.url),
+                  await this.handleFetch(args?.id),
                   null,
                   2
                 )
@@ -246,38 +268,167 @@ class MagentoMCPServer {
     }
   }
 
-  private async handleFetch(url: string) {
-    console.log(`🔍 Fetch request for URL: ${url}`);
+  private async handleSearch(query: string) {
+    console.log(`🔍 Search request for query: ${query}`);
     
     try {
-      // Parse the URL to extract resource type and query parameters
-      const [resource, queryString] = url.split('?');
-      const queryParams = new URLSearchParams(queryString || '');
+      const results: Array<{id: string, title: string, url: string}> = [];
       
-      // Extract common parameters
-      const limit = parseInt(queryParams.get('limit') || '20');
-      const page = parseInt(queryParams.get('page') || '1');
-      const query = queryParams.get('query') || '';
+      // Parse query to determine what to search for
+      const lowerQuery = query.toLowerCase();
       
-      switch (resource.toLowerCase()) {
-        case 'products':
-          return await this.fetchProducts(query, limit, page);
+      // Search products
+      if (lowerQuery.includes('product') || lowerQuery.includes('$') || lowerQuery.includes('price')) {
+        const filters = this.parseProductQuery(query);
+        const productResults = await this.catalogTools.getAllProducts(filters, 10, 1);
+        
+        productResults.items.forEach(product => {
+          results.push({
+            id: `product-${product.id}`,
+            title: `${product.name} - $${product.price}`,
+            url: `magento://products/${product.id}`
+          });
+        });
+      }
+      
+      // Search orders
+      if (lowerQuery.includes('order') || lowerQuery.includes('processing') || lowerQuery.includes('pending') || lowerQuery.includes('complete')) {
+        const filters = this.parseOrderQuery(query);
+        const orderResults = await this.salesTools.getAllOrders(filters, 10, 1);
+        
+        orderResults.items.forEach(order => {
+          results.push({
+            id: `order-${order.entity_id}`,
+            title: `Order #${order.increment_id} - $${order.grand_total} (${order.status})`,
+            url: `magento://orders/${order.entity_id}`
+          });
+        });
+      }
+      
+      // Search customers
+      if (lowerQuery.includes('customer') || lowerQuery.includes('@') || lowerQuery.includes('gmail') || lowerQuery.includes('email')) {
+        const filters = this.parseCustomerQuery(query);
+        const customerResults = await this.customerTools.getAllCustomers(filters, 10, 1);
+        
+        customerResults.items.forEach(customer => {
+          results.push({
+            id: `customer-${customer.id}`,
+            title: `${customer.firstname} ${customer.lastname} (${customer.email})`,
+            url: `magento://customers/${customer.id}`
+          });
+        });
+      }
+      
+      // Search categories
+      if (lowerQuery.includes('categor')) {
+        const categoryResults = await this.catalogTools.getAllCategories();
+        
+        categoryResults.flattened_categories.slice(0, 10).forEach(category => {
+          results.push({
+            id: `category-${category.id}`,
+            title: `${category.name} (Level ${category.level})`,
+            url: `magento://categories/${category.id}`
+          });
+        });
+      }
+      
+      return { results };
+    } catch (error) {
+      throw new Error(`Search failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async handleFetch(id: string) {
+    console.log(`🔍 Fetch request for ID: ${id}`);
+    
+    try {
+      const [resourceType, resourceId] = id.split('-');
+      
+      switch (resourceType) {
+        case 'product':
+          return await this.fetchProductById(resourceId);
           
-        case 'orders':
-          return await this.fetchOrders(query, limit, page);
+        case 'order':
+          return await this.fetchOrderById(resourceId);
           
-        case 'customers':
-          return await this.fetchCustomers(query, limit, page);
+        case 'customer':
+          return await this.fetchCustomerById(resourceId);
           
-        case 'categories':
-          return await this.fetchCategories();
+        case 'category':
+          return await this.fetchCategoryById(resourceId);
           
         default:
-          throw new Error(`Unknown resource: ${resource}`);
+          throw new Error(`Unknown resource type: ${resourceType}`);
       }
     } catch (error) {
       throw new Error(`Fetch failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+
+  private async fetchProductById(id: string) {
+    const product = await this.magentoClient.getProductById(parseInt(id));
+    
+    return {
+      id: `product-${product.id}`,
+      title: product.name,
+      text: JSON.stringify(product, null, 2),
+      url: `magento://products/${product.id}`,
+      metadata: {
+        source: 'magento_products',
+        price: product.price,
+        sku: product.sku,
+        status: product.status
+      }
+    };
+  }
+
+  private async fetchOrderById(id: string) {
+    const order = await this.magentoClient.getOrderById(parseInt(id));
+    
+    return {
+      id: `order-${order.entity_id}`,
+      title: `Order #${order.increment_id}`,
+      text: JSON.stringify(order, null, 2),
+      url: `magento://orders/${order.entity_id}`,
+      metadata: {
+        source: 'magento_orders',
+        total: order.grand_total,
+        status: order.status,
+        customer_email: order.customer_email
+      }
+    };
+  }
+
+  private async fetchCustomerById(id: string) {
+    const customer = await this.magentoClient.getCustomerById(parseInt(id));
+    
+    return {
+      id: `customer-${customer.id}`,
+      title: `${customer.firstname} ${customer.lastname}`,
+      text: JSON.stringify(customer, null, 2),
+      url: `magento://customers/${customer.id}`,
+      metadata: {
+        source: 'magento_customers',
+        email: customer.email,
+        created_at: customer.created_at
+      }
+    };
+  }
+
+  private async fetchCategoryById(id: string) {
+    const category = await this.magentoClient.getCategoryById(parseInt(id));
+    
+    return {
+      id: `category-${category.id}`,
+      title: category.name,
+      text: JSON.stringify(category, null, 2),
+      url: `magento://categories/${category.id}`,
+      metadata: {
+        source: 'magento_categories',
+        level: category.level,
+        is_active: category.is_active
+      }
+    };
   }
 
   private async fetchProducts(query: string, limit: number, page: number) {
