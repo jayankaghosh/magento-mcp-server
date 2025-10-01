@@ -119,6 +119,29 @@ class MagentoMCPServer {
             currentPage: { type: 'number' }
           }
         }
+      },
+      {
+        name: 'search_store',
+        description: 'Search across products, orders, customers, and categories using natural language queries. This is the main search function that ChatGPT should use for any store-related questions.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            query: { 
+              type: 'string', 
+              description: 'Natural language search query (e.g., "products under $50", "orders from last month", "customers from California")' 
+            },
+            scope: { 
+              type: 'array', 
+              items: { type: 'string', enum: ['products', 'orders', 'customers', 'categories'] },
+              description: 'Which data types to search in. If not specified, searches all types.'
+            },
+            limit: { 
+              type: 'number', 
+              description: 'Maximum number of results to return (default: 20)' 
+            }
+          },
+          required: ['query']
+        }
       }
     ];
   }
@@ -196,6 +219,20 @@ class MagentoMCPServer {
             ]
           };
 
+        case 'search_store':
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  await this.handleStoreSearch(args?.query, args?.scope, args?.limit),
+                  null,
+                  2
+                )
+              }
+            ]
+          };
+
         default:
           throw new Error(`Unknown tool: ${name}`);
       }
@@ -210,6 +247,175 @@ class MagentoMCPServer {
         isError: true
       };
     }
+  }
+
+  private async handleStoreSearch(query: string, scope?: string[], limit: number = 20) {
+    const results: any = {
+      query: query,
+      results: {
+        products: [],
+        orders: [],
+        customers: [],
+        categories: []
+      },
+      summary: {
+        total_results: 0,
+        search_scope: scope || ['products', 'orders', 'customers', 'categories']
+      }
+    };
+
+    const searchScope = scope || ['products', 'orders', 'customers', 'categories'];
+    const searchLimit = Math.min(limit, 100); // Cap at 100 results
+
+    try {
+      // Parse the query to extract filters and search terms
+      const searchFilters = this.parseSearchQuery(query);
+
+      // Search products
+      if (searchScope.includes('products')) {
+        try {
+          const productResults = await this.catalogTools.getAllProducts(
+            searchFilters.productFilters,
+            searchLimit,
+            1
+          );
+          results.results.products = productResults.items;
+          results.summary.total_results += productResults.items.length;
+        } catch (error) {
+          console.error('Error searching products:', error);
+        }
+      }
+
+      // Search orders
+      if (searchScope.includes('orders')) {
+        try {
+          const orderResults = await this.salesTools.getAllOrders(
+            searchFilters.orderFilters,
+            searchLimit,
+            1
+          );
+          results.results.orders = orderResults.items;
+          results.summary.total_results += orderResults.items.length;
+        } catch (error) {
+          console.error('Error searching orders:', error);
+        }
+      }
+
+      // Search customers
+      if (searchScope.includes('customers')) {
+        try {
+          const customerResults = await this.customerTools.getAllCustomers(
+            searchFilters.customerFilters,
+            searchLimit,
+            1
+          );
+          results.results.customers = customerResults.items;
+          results.summary.total_results += customerResults.items.length;
+        } catch (error) {
+          console.error('Error searching customers:', error);
+        }
+      }
+
+      // Search categories
+      if (searchScope.includes('categories')) {
+        try {
+          const categoryResults = await this.catalogTools.getAllCategories();
+          results.results.categories = [categoryResults.root_category];
+          results.summary.total_results += 1;
+        } catch (error) {
+          console.error('Error searching categories:', error);
+        }
+      }
+
+      return results;
+    } catch (error) {
+      throw new Error(`Search failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private parseSearchQuery(query: string) {
+    const productFilters: Array<{ field: string; value: any; condition_type?: string }> = [];
+    const orderFilters: Array<{ field: string; value: any; condition_type?: string }> = [];
+    const customerFilters: Array<{ field: string; value: any; condition_type?: string }> = [];
+
+    const lowerQuery = query.toLowerCase();
+
+    // Parse price filters
+    const priceMatch = lowerQuery.match(/(?:under|less than|<)\s*\$?(\d+)/);
+    if (priceMatch) {
+      productFilters.push({
+        field: 'price',
+        value: priceMatch[1],
+        condition_type: 'lt'
+      });
+    }
+
+    const priceOverMatch = lowerQuery.match(/(?:over|more than|greater than|>)\s*\$?(\d+)/);
+    if (priceOverMatch) {
+      productFilters.push({
+        field: 'price',
+        value: priceOverMatch[1],
+        condition_type: 'gt'
+      });
+    }
+
+    // Parse status filters
+    if (lowerQuery.includes('enabled') || lowerQuery.includes('active')) {
+      productFilters.push({
+        field: 'status',
+        value: '1',
+        condition_type: 'eq'
+      });
+    }
+
+    if (lowerQuery.includes('disabled') || lowerQuery.includes('inactive')) {
+      productFilters.push({
+        field: 'status',
+        value: '2',
+        condition_type: 'eq'
+      });
+    }
+
+    // Parse order status filters
+    if (lowerQuery.includes('pending')) {
+      orderFilters.push({
+        field: 'status',
+        value: 'pending',
+        condition_type: 'eq'
+      });
+    }
+
+    if (lowerQuery.includes('processing')) {
+      orderFilters.push({
+        field: 'status',
+        value: 'processing',
+        condition_type: 'eq'
+      });
+    }
+
+    if (lowerQuery.includes('complete')) {
+      orderFilters.push({
+        field: 'status',
+        value: 'complete',
+        condition_type: 'eq'
+      });
+    }
+
+    // Parse email domain filters for customers
+    const emailMatch = lowerQuery.match(/(\w+\.com|\w+\.org|\w+\.net)/);
+    if (emailMatch) {
+      customerFilters.push({
+        field: 'email',
+        value: `%${emailMatch[1]}`,
+        condition_type: 'like'
+      });
+    }
+
+    return {
+      productFilters,
+      orderFilters,
+      customerFilters
+    };
   }
 
   private setupToolHandlers() {
@@ -482,6 +688,29 @@ class MagentoMCPServer {
                   }
                 }
               }
+            }
+          },
+          {
+            name: 'search_store',
+            description: 'Search across products, orders, customers, and categories using natural language queries. This is the main search function that ChatGPT should use for any store-related questions.',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                query: { 
+                  type: 'string', 
+                  description: 'Natural language search query (e.g., "products under $50", "orders from last month", "customers from California")' 
+                },
+                scope: { 
+                  type: 'array', 
+                  items: { type: 'string', enum: ['products', 'orders', 'customers', 'categories'] },
+                  description: 'Which data types to search in. If not specified, searches all types.'
+                },
+                limit: { 
+                  type: 'number', 
+                  description: 'Maximum number of results to return (default: 20)' 
+                }
+              },
+              required: ['query']
             }
           }
         ] as Tool[]
