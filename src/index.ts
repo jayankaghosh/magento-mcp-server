@@ -121,7 +121,7 @@ class MagentoMCPServer {
         }
       },
       {
-        name: 'search_store',
+        name: 'search',
         description: 'Search across products, orders, customers, and categories using natural language queries. This is the main search function that ChatGPT should use for any store-related questions.',
         inputSchema: {
           type: 'object',
@@ -219,7 +219,7 @@ class MagentoMCPServer {
             ]
           };
 
-        case 'search_store':
+        case 'search':
           return {
             content: [
               {
