@@ -121,26 +121,23 @@ class MagentoMCPServer {
         }
       },
       {
-        name: 'search',
-        description: 'Search across products, orders, customers, and categories using natural language queries. This is the main search function that ChatGPT should use for any store-related questions.',
+        name: 'fetch',
+        description: 'Fetch data from the Magento store. Use this to retrieve information about products, orders, customers, and categories. Supports natural language queries.',
         inputSchema: {
           type: 'object',
           properties: {
-            query: { 
+            url: { 
               type: 'string', 
-              description: 'Natural language search query (e.g., "products under $50", "orders from last month", "customers from California")' 
+              description: 'Resource URL to fetch. Examples: "products", "orders", "customers", "categories", "products?query=under $50", "orders?status=processing"' 
             },
-            scope: { 
-              type: 'array', 
-              items: { type: 'string', enum: ['products', 'orders', 'customers', 'categories'] },
-              description: 'Which data types to search in. If not specified, searches all types.'
-            },
-            limit: { 
-              type: 'number', 
-              description: 'Maximum number of results to return (default: 20)' 
+            method: {
+              type: 'string',
+              enum: ['GET'],
+              default: 'GET',
+              description: 'HTTP method (only GET supported)'
             }
           },
-          required: ['query']
+          required: ['url']
         }
       }
     ];
@@ -219,13 +216,13 @@ class MagentoMCPServer {
             ]
           };
 
-        case 'search':
+        case 'fetch':
           return {
             content: [
               {
                 type: 'text',
                 text: JSON.stringify(
-                  await this.handleStoreSearch(args?.query, args?.scope, args?.limit),
+                  await this.handleFetch(args?.url),
                   null,
                   2
                 )
@@ -247,6 +244,194 @@ class MagentoMCPServer {
         isError: true
       };
     }
+  }
+
+  private async handleFetch(url: string) {
+    console.log(`🔍 Fetch request for URL: ${url}`);
+    
+    try {
+      // Parse the URL to extract resource type and query parameters
+      const [resource, queryString] = url.split('?');
+      const queryParams = new URLSearchParams(queryString || '');
+      
+      // Extract common parameters
+      const limit = parseInt(queryParams.get('limit') || '20');
+      const page = parseInt(queryParams.get('page') || '1');
+      const query = queryParams.get('query') || '';
+      
+      switch (resource.toLowerCase()) {
+        case 'products':
+          return await this.fetchProducts(query, limit, page);
+          
+        case 'orders':
+          return await this.fetchOrders(query, limit, page);
+          
+        case 'customers':
+          return await this.fetchCustomers(query, limit, page);
+          
+        case 'categories':
+          return await this.fetchCategories();
+          
+        default:
+          throw new Error(`Unknown resource: ${resource}`);
+      }
+    } catch (error) {
+      throw new Error(`Fetch failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async fetchProducts(query: string, limit: number, page: number) {
+    const filters = this.parseProductQuery(query);
+    const result = await this.catalogTools.getAllProducts(filters, limit, page);
+    
+    return {
+      resource: 'products',
+      query: query,
+      total_count: result.total_count,
+      page: page,
+      limit: limit,
+      items: result.items
+    };
+  }
+
+  private async fetchOrders(query: string, limit: number, page: number) {
+    const filters = this.parseOrderQuery(query);
+    const result = await this.salesTools.getAllOrders(filters, limit, page);
+    
+    return {
+      resource: 'orders',
+      query: query,
+      total_count: result.total_count,
+      page: page,
+      limit: limit,
+      items: result.items
+    };
+  }
+
+  private async fetchCustomers(query: string, limit: number, page: number) {
+    const filters = this.parseCustomerQuery(query);
+    const result = await this.customerTools.getAllCustomers(filters, limit, page);
+    
+    return {
+      resource: 'customers',
+      query: query,
+      total_count: result.total_count,
+      page: page,
+      limit: limit,
+      items: result.items
+    };
+  }
+
+  private async fetchCategories() {
+    const result = await this.catalogTools.getAllCategories();
+    
+    return {
+      resource: 'categories',
+      total_count: result.total_count,
+      items: result.flattened_categories,
+      root_category: result.root_category
+    };
+  }
+
+  private parseProductQuery(query: string): Array<{ field: string; value: any; condition_type?: string }> {
+    const filters: Array<{ field: string; value: any; condition_type?: string }> = [];
+    
+    if (!query) return filters;
+    
+    const lowerQuery = query.toLowerCase();
+
+    // Parse price filters
+    const priceMatch = lowerQuery.match(/(?:under|less than|<)\s*\$?(\d+)/);
+    if (priceMatch) {
+      filters.push({
+        field: 'price',
+        value: priceMatch[1],
+        condition_type: 'lt'
+      });
+    }
+
+    const priceOverMatch = lowerQuery.match(/(?:over|more than|greater than|>)\s*\$?(\d+)/);
+    if (priceOverMatch) {
+      filters.push({
+        field: 'price',
+        value: priceOverMatch[1],
+        condition_type: 'gt'
+      });
+    }
+
+    // Parse status filters
+    if (lowerQuery.includes('enabled') || lowerQuery.includes('active')) {
+      filters.push({
+        field: 'status',
+        value: '1',
+        condition_type: 'eq'
+      });
+    }
+
+    if (lowerQuery.includes('disabled') || lowerQuery.includes('inactive')) {
+      filters.push({
+        field: 'status',
+        value: '2',
+        condition_type: 'eq'
+      });
+    }
+
+    return filters;
+  }
+
+  private parseOrderQuery(query: string): Array<{ field: string; value: any; condition_type?: string }> {
+    const filters: Array<{ field: string; value: any; condition_type?: string }> = [];
+    
+    if (!query) return filters;
+    
+    const lowerQuery = query.toLowerCase();
+
+    // Parse order status filters
+    if (lowerQuery.includes('pending')) {
+      filters.push({
+        field: 'status',
+        value: 'pending',
+        condition_type: 'eq'
+      });
+    }
+
+    if (lowerQuery.includes('processing')) {
+      filters.push({
+        field: 'status',
+        value: 'processing',
+        condition_type: 'eq'
+      });
+    }
+
+    if (lowerQuery.includes('complete')) {
+      filters.push({
+        field: 'status',
+        value: 'complete',
+        condition_type: 'eq'
+      });
+    }
+
+    return filters;
+  }
+
+  private parseCustomerQuery(query: string): Array<{ field: string; value: any; condition_type?: string }> {
+    const filters: Array<{ field: string; value: any; condition_type?: string }> = [];
+    
+    if (!query) return filters;
+    
+    const lowerQuery = query.toLowerCase();
+
+    // Parse email domain filters for customers
+    const emailMatch = lowerQuery.match(/(\w+\.com|\w+\.org|\w+\.net)/);
+    if (emailMatch) {
+      filters.push({
+        field: 'email',
+        value: `%${emailMatch[1]}`,
+        condition_type: 'like'
+      });
+    }
+
+    return filters;
   }
 
   private async handleStoreSearch(query: string, scope?: string[], limit: number = 20) {
